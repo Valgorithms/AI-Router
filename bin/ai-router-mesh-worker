@@ -1,0 +1,147 @@
+#!/usr/bin/env php
+<?php
+
+declare(strict_types=1);
+
+require dirname(__DIR__) . '/vendor/autoload.php';
+
+use VzgCoders\AiRouter\Application;
+use VzgCoders\AiRouter\Mesh\MeshTranslationWorker;
+use VzgCoders\AiRouter\Support\Env;
+
+$args = $argv;
+array_shift($args);
+
+$listen = '127.0.0.1:0';
+$stateDir = null;
+$tokenFile = null;
+$timeoutSeconds = MeshTranslationWorker::DEFAULT_TIMEOUT_SECONDS;
+$maxTextLength = MeshTranslationWorker::DEFAULT_MAX_TEXT_LENGTH;
+
+while ($args !== []) {
+    $arg = array_shift($args);
+    if ($arg === '--listen') {
+        $listen = array_shift($args);
+        if ($listen === null || $listen === '') {
+            fwrite(STDERR, "--listen requires a 127.0.0.1:PORT address.\n");
+            exit(2);
+        }
+        continue;
+    }
+    if ($arg === '--state-dir') {
+        $stateDir = array_shift($args);
+        if ($stateDir === null || $stateDir === '') {
+            fwrite(STDERR, "--state-dir requires a directory path.\n");
+            exit(2);
+        }
+        continue;
+    }
+    if ($arg === '--token-file') {
+        $tokenFile = array_shift($args);
+        if ($tokenFile === null || $tokenFile === '') {
+            fwrite(STDERR, "--token-file requires a file path.\n");
+            exit(2);
+        }
+        continue;
+    }
+    if ($arg === '--timeout') {
+        $raw = array_shift($args);
+        if ($raw === null || !is_numeric($raw)) {
+            fwrite(STDERR, "--timeout requires a numeric value in seconds.\n");
+            exit(2);
+        }
+        $timeoutSeconds = (float) $raw;
+        continue;
+    }
+    if ($arg === '--max-text-length') {
+        $raw = array_shift($args);
+        if ($raw === null || preg_match('/^\d+$/D', $raw) !== 1) {
+            fwrite(STDERR, "--max-text-length requires a positive integer.\n");
+            exit(2);
+        }
+        $maxTextLength = (int) $raw;
+        continue;
+    }
+    if ($arg === '--help' || $arg === '-h') {
+        echo "Usage: ai-router-mesh-worker [--listen 127.0.0.1:PORT] [--state-dir PATH] [--token-file PATH] [--timeout SEC] [--max-text-length N]\n";
+        echo "Environment: AI_ROUTER_MESH_TOKEN (64-hex token when --token-file is omitted).\n";
+        exit(0);
+    }
+    fwrite(STDERR, "Unknown argument.\n");
+    exit(2);
+}
+
+$root = Phar::running(false) !== '' ? getcwd() : dirname(__DIR__);
+Env::load($root);
+
+if ($tokenFile !== null) {
+    $rawToken = @file_get_contents($tokenFile);
+    if ($rawToken === false) {
+        fwrite(STDERR, "Unable to read token file.\n");
+        exit(2);
+    }
+    $token = rtrim($rawToken, "\r\n");
+    if (!MeshTranslationWorker::isValidHexToken($token)) {
+        fwrite(STDERR, "Token file must contain exactly 64 hexadecimal characters.\n");
+        exit(2);
+    }
+} else {
+    $envToken = Env::string('AI_ROUTER_MESH_TOKEN');
+    if ($envToken !== null && $envToken !== '') {
+        if (!MeshTranslationWorker::isValidHexToken($envToken)) {
+            fwrite(STDERR, "AI_ROUTER_MESH_TOKEN must contain exactly 64 hexadecimal characters.\n");
+            exit(2);
+        }
+        $token = $envToken;
+    } elseif ($stateDir !== null) {
+        $token = bin2hex(random_bytes(32));
+    } else {
+        fwrite(STDERR, "Specify --state-dir, --token-file, or AI_ROUTER_MESH_TOKEN.\n");
+        exit(2);
+    }
+}
+
+try {
+    MeshTranslationWorker::parseLoopbackListen($listen);
+    $router = Application::create($root);
+    $worker = MeshTranslationWorker::fromRouter(
+        router: $router,
+        authToken: $token,
+        provenance: MeshTranslationWorker::PROVENANCE_MEASURED,
+        maxTextLength: $maxTextLength,
+        timeoutSeconds: $timeoutSeconds,
+    );
+    $address = $worker->start($listen);
+} catch (Throwable $e) {
+    fwrite(STDERR, 'Failed to start mesh worker: ' . str_replace($token, '[REDACTED]', $e->getMessage()) . "\n");
+    exit(2);
+}
+
+if ($stateDir !== null) {
+    try {
+        $info = MeshTranslationWorker::writeIpcDiscoveryFiles($stateDir, (int) $worker->port(), $token);
+        register_shutdown_function(static function () use ($stateDir, $info): void {
+            $baseDir = rtrim($stateDir, '/\\');
+            $infoPath = $baseDir . DIRECTORY_SEPARATOR . MeshTranslationWorker::INFO_FILE;
+            $tokenPath = $baseDir . DIRECTORY_SEPARATOR . MeshTranslationWorker::TOKEN_FILE;
+            try {
+                $current = MeshTranslationWorker::readIpcEndpoint($stateDir);
+            } catch (Throwable) {
+                return;
+            }
+            if ($current['port'] === $info['port'] && $current['pid'] === $info['pid']) {
+                @unlink($infoPath);
+                @unlink($tokenPath);
+            }
+        });
+    } catch (Throwable $e) {
+        $worker->stop();
+        fwrite(STDERR, 'Failed to write IPC discovery files: ' . str_replace($token, '[REDACTED]', $e->getMessage()) . "\n");
+        exit(2);
+    }
+}
+
+fwrite(
+    STDERR,
+    "AI Router mesh worker listening on {$address} (op: ai.translate, scope: compute, features: ai_router,ollama)\n",
+);
